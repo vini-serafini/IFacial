@@ -17,6 +17,10 @@ from app.services.liberacao_service import (
     LiberacaoService
 )
 
+from app.services.arduino_service import (
+    ArduinoService
+)
+
 from app.views.camera_view import (
     CameraView
 )
@@ -47,6 +51,7 @@ class ReconhecimentoController:
         ]
 
         self.camera = CameraService()
+        self.arduino = ArduinoService()
 
         # ==========================
         # CONTROLE
@@ -57,6 +62,13 @@ class ReconhecimentoController:
         self.rostos_presentes = {}
 
         self.ultimo_frame_visto = {}
+
+        # Guarda o resultado enquanto o mesmo rosto continua diante da câmera.
+        # Sem isso, a regra escolar era recalculada em todos os frames.
+        self.resultados_presentes = {}
+
+        # Somente um ciclo mecânico pode existir por vez.
+        self.matricula_ciclo_porta = None
 
         # ==========================
         # INTERFACE
@@ -73,7 +85,6 @@ class ReconhecimentoController:
     # ==========================
 
     def executar(self):
-
         while True:
 
             sucesso, frame = (
@@ -89,6 +100,7 @@ class ReconhecimentoController:
                 break
 
             agora = time.time()
+            self.processar_eventos_arduino(agora)
 
             # ==========================
             # PROCESSAR FRAME
@@ -106,25 +118,26 @@ class ReconhecimentoController:
             # ==========================
 
             self.ultimo_aluno = None
-
             self.ultima_face = None
-
             self.ultimo_status = False
-
             self.ultimo_resultado = None
+
+            # Por segurança, não tenta identificar nem liberar ninguém quando
+            # mais de uma pessoa aparece diante da câmera.
+            if len(faces) > 1:
+                self.ultimo_resultado = {
+                    'mensagem': 'APENAS UMA PESSOA POR VEZ'
+                }
+                encodings = []
 
             # ==========================
             # PROCESSAR ROSTOS
             # ==========================
 
-            for (
-                encoding,
-                face
-            ) in zip(
+            for encoding, face in zip(
                 encodings,
                 faces
             ):
-
                 (
                     comparacoes,
                     distancias,
@@ -134,19 +147,15 @@ class ReconhecimentoController:
                     self.encodings_conhecidos
                 )
 
-                # ==========================
-                # RECONHECIDO
-                # ==========================
+                if melhor_indice is None:
+                    self.ultimo_aluno = None
+                    self.ultima_face = face
+                    self.ultimo_status = False
+                    self.ultimo_resultado = None
+                    continue
 
-                if (
-                    comparacoes[
-                        melhor_indice
-                    ]
-                ):
-
-                    aluno = self.alunos[
-                        melhor_indice
-                    ]
+                if comparacoes[melhor_indice]:
+                    aluno = self.alunos[melhor_indice]
 
                     (
                         liberado,
@@ -157,34 +166,16 @@ class ReconhecimentoController:
                     )
 
                     self.ultimo_aluno = aluno
-
                     self.ultima_face = face
-
                     self.ultimo_status = liberado
-
                     self.ultimo_resultado = resultado
-
-                # ==========================
-                # DESCONHECIDO
-                # ==========================
-
                 else:
-
                     self.ultimo_aluno = None
-
                     self.ultima_face = face
-
                     self.ultimo_status = False
-
                     self.ultimo_resultado = None
 
-            # ==========================
-            # REMOVER AUSENTES
-            # ==========================
-
-            self.remover_ausentes(
-                agora
-            )
+            self.remover_ausentes(agora)
 
             # ==========================
             # INTERFACE
@@ -216,6 +207,46 @@ class ReconhecimentoController:
         self.finalizar()
 
     # ==========================
+    # CONTROLE DA PORTA
+    # ==========================
+
+    def iniciar_ciclo_porta(self, aluno, agora):
+        if self.matricula_ciclo_porta is not None:
+            return False
+
+        if not self.arduino.abrir():
+            return False
+
+        self.matricula_ciclo_porta = aluno.matricula
+        print(f'Comando ABRIR enviado para {aluno.nome}.')
+        return True
+
+    @staticmethod
+    def resultado_com_mensagem(resultado, mensagem):
+        resultado_exibicao = dict(resultado)
+        resultado_exibicao['mensagem'] = mensagem
+        return resultado_exibicao
+
+    def processar_eventos_arduino(self, agora):
+        for evento in self.arduino.ler_eventos():
+            if evento == 'PORTA_ABERTA':
+                print('Arduino confirmou: porta aberta.')
+
+            elif evento == 'PORTA_FECHADA':
+                matricula = self.matricula_ciclo_porta
+
+                if matricula is not None:
+                    # O cooldown começa somente quando o Arduino confirma que
+                    # terminou de fechar a porta.
+                    self.ultimos_acessos[matricula] = agora
+                    print(
+                        'Arduino confirmou: porta fechada. '
+                        f'Cooldown iniciado para {matricula}.'
+                    )
+
+                self.matricula_ciclo_porta = None
+
+    # ==========================
     # PROCESSAR ALUNO
     # ==========================
 
@@ -224,15 +255,6 @@ class ReconhecimentoController:
         aluno,
         agora
     ):
-
-        # ==========================
-        # RESULTADO LIBERAÇÃO
-        # ==========================
-
-        resultado = (
-            LiberacaoService
-            .aluno_pode_sair(aluno)
-        )
 
         matricula = aluno.matricula
 
@@ -243,6 +265,10 @@ class ReconhecimentoController:
         self.ultimo_frame_visto[
             matricula
         ] = agora
+
+        resultado = self.resultados_presentes.get(
+            matricula
+        )
 
         # ==========================
         # JÁ PRESENTE
@@ -299,17 +325,30 @@ class ReconhecimentoController:
 
                 if restante <= 0:
 
-                    self.rostos_presentes[
-                        matricula
-                    ] = 'liberado'
+                    # O fim do cooldown não pode ignorar a regra escolar.
+                    if resultado.get('liberado', False):
+                        if self.iniciar_ciclo_porta(aluno, agora):
+                            self.rostos_presentes[
+                                matricula
+                            ] = 'liberado'
+                            return True, resultado
 
-                    self.ultimos_acessos[
-                        matricula
-                    ] = agora
-
-                    return True, resultado
+                        return False, self.resultado_com_mensagem(
+                            resultado,
+                            'PORTA INDISPONIVEL'
+                        )
 
                 return False, resultado
+
+        # Consulta a regra apenas quando o aluno aparece. Enquanto ele permanecer
+        # diante da câmera, os frames seguintes reutilizam este resultado.
+        resultado = (
+            LiberacaoService
+            .aluno_pode_sair(aluno)
+        )
+        self.resultados_presentes[
+            matricula
+        ] = resultado
 
         # ==========================
         # REGRA ESCOLAR
@@ -364,9 +403,16 @@ class ReconhecimentoController:
             f'{aluno.nome} liberado'
         )
 
-        self.ultimos_acessos[
-            matricula
-        ] = agora
+        if not self.iniciar_ciclo_porta(aluno, agora):
+            self.rostos_presentes[
+                matricula
+            ] = 'bloqueado'
+            return False, self.resultado_com_mensagem(
+                resultado,
+                'ARDUINO DESCONECTADO'
+                if not self.arduino.conectado
+                else 'PORTA EM USO'
+            )
 
         self.rostos_presentes[
             matricula
@@ -417,6 +463,11 @@ class ReconhecimentoController:
                 None
             )
 
+            self.resultados_presentes.pop(
+                matricula,
+                None
+            )
+
     # ==========================
     # FINALIZAR
     # ==========================
@@ -424,5 +475,7 @@ class ReconhecimentoController:
     def finalizar(self):
 
         self.camera.liberar()
+
+        self.arduino.fechar_conexao()
 
         CameraView.fechar()

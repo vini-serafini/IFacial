@@ -1,4 +1,6 @@
 import gspread
+import time
+import unicodedata
 
 from datetime import datetime
 
@@ -6,8 +8,26 @@ from oauth2client.service_account import (
     ServiceAccountCredentials
 )
 
+from app.config.settings import (
+    TEMPO_CACHE_PLANILHA
+)
+
 print("Aqui é o liberacao_serivice")
 class LiberacaoService:
+
+    @staticmethod
+    def normalizar_aula(texto):
+        # NFKC transforma, por exemplo, o caractere romano Unicode "Ⅰ" em "I".
+        texto = unicodedata.normalize(
+            'NFKC',
+            str(texto)
+        )
+
+        # split/join também remove espaços invisíveis comuns, quebras de linha
+        # e sequências de espaços trazidas das células da planilha.
+        return ' '.join(
+            texto.upper().split()
+        )
 
     # =========================================================
     # CONFIGURAÇÕES
@@ -27,9 +47,7 @@ class LiberacaoService:
     # =========================================================
 
     url_plan = (
-        "https://docs.google.com/spreadsheets/d/"
-        "1P0TrHMAze0SBN_YRPHzRT2Z-eOQQ8N0Eqyb4kmEgzm4/"
-        "edit?gid=268787651#gid=268787651"
+        "https://docs.google.com/spreadsheets/d/1f5NuQ4r3w2LaxlZ0dxjqyYvPIv-Yg2W0uXfxKte1xMw/edit?gid=268787651#gid=268787651"
     )
 
     cred = "credencial.json"
@@ -80,7 +98,9 @@ class LiberacaoService:
         "REUNIAO",
         "CONSELHO",
         "SEM AULA",
-        ""#,
+        "",
+        "Programação I",
+        "PROGRAMAÇÃO I",
         #"GEOGRAFIA (GEO.)",
         #"L. PORTUGUESA",
         #"OPT. FIS / PROD. TEX"
@@ -111,6 +131,30 @@ class LiberacaoService:
         url_plan
     )
 
+    _cache_dados = {}
+
+    @staticmethod
+    def _carregar_dados(turma):
+        agora = time.monotonic()
+        cache = LiberacaoService._cache_dados.get(turma)
+
+        if cache is not None:
+            criado_em, dados = cache
+
+            if agora - criado_em < TEMPO_CACHE_PLANILHA:
+                return dados
+
+        aba = LiberacaoService.planilha.worksheet(
+            LiberacaoService.ABAS[turma]
+        )
+        dados = aba.get_all_values()
+        LiberacaoService._cache_dados[turma] = (
+            agora,
+            dados
+        )
+
+        return dados
+
     # =========================================================
     # LIBERAÇÃO
     # =========================================================
@@ -137,15 +181,10 @@ class LiberacaoService:
         # ABRIR ABA
         # =====================================================
 
-        aba = (
-            LiberacaoService.planilha
-            .worksheet(
-                LiberacaoService.ABAS[turma]
-            )
+        dados = LiberacaoService._carregar_dados(
+            turma
         )
-
-        dados = aba.get_all_values()
-        print("Planilha carregada")
+        print("Planilha carregada (cache de 60 segundos)")
 
         # =====================================================
         # DATA
@@ -202,7 +241,13 @@ class LiberacaoService:
         # HORÁRIO ATUAL
         # =====================================================
 
-        agora = datetime.now().time()
+        #agora = datetime.now().time()
+
+        agora = datetime.strptime(
+            "15:40",
+            "%H:%M"
+            ).time()
+
         print("Horario atual:", agora)
 
         intervalos = [
@@ -234,10 +279,7 @@ class LiberacaoService:
                     "status": "INTERVALO"
                 }
 
-        # agora = datetime.strptime(
-        #     "15:40",
-        #     "%H:%M"
-        # ).time()
+       
 
         # =====================================================
         # PERÍODO JÁ TERMINOU
@@ -257,8 +299,6 @@ class LiberacaoService:
                 "nome": aluno.nome,
 
                 "turma": aluno.turma,
-
-                "periodo": periodo_turma,
 
                 "data": hoje,
 
@@ -306,8 +346,6 @@ class LiberacaoService:
 
                 "liberado": False,
 
-                "periodo": periodo_turma,
-
                 "status": "INTERVALO"
             }
 
@@ -351,10 +389,8 @@ class LiberacaoService:
 
             if col_dia < len(linha):
 
-                aula = (
+                aula = LiberacaoService.normalizar_aula(
                     linha[col_dia]
-                    .strip()
-                    .upper()
                 )
 
                 al_rest.append(
@@ -366,17 +402,22 @@ class LiberacaoService:
         # =====================================================
 
         liberado = True
+        aula_bloqueadora = None
+        palavras_liberadas = {
+            LiberacaoService.normalizar_aula(aula)
+            for aula in LiberacaoService.plv_lib
+        }
 
         for aula in al_rest:
 
             if (
                 aula
                 not in
-                LiberacaoService
-                .plv_lib
+                palavras_liberadas
             ):
 
                 liberado = False
+                aula_bloqueadora = aula
                 break
 
         # =====================================================
@@ -389,6 +430,7 @@ class LiberacaoService:
         print("Aula atual", n_al_agr)
         print("Materia atual", materia_atual)
         print("Aulas Restantes", al_rest)
+        print("Aula que bloqueou", repr(aula_bloqueadora))
         print("=======================\n")
 
 
@@ -416,5 +458,9 @@ class LiberacaoService:
 
             "aulas_restantes": (
                 al_rest
+            ),
+
+            "aula_bloqueadora": (
+                aula_bloqueadora
             )
         }

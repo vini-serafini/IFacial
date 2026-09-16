@@ -1,8 +1,9 @@
-from tkinter import Tk
-from tkinter.filedialog import askopenfilename
-
 from app.services.cadastro_service import (
     CadastroService
+)
+
+from app.views.cadastro_view import (
+    CadastroView
 )
 
 
@@ -10,63 +11,26 @@ class CadastroController:
 
     @staticmethod
     def executar():
+        dados = CadastroView.coletar_dados()
 
-        matricula = input(
-            'Matrícula: '
-        )
-
-        nome = input(
-            'Nome: '
-        )
-
-        turma = input(
-            'Turma (1A, 1B, 2A...): '
-        ).upper()
-
-        # ==========================
-        # SELECIONAR IMAGEM
-        # ==========================
-
-        from tkinter import Tk
-        from tkinter import filedialog
-
-        root = Tk()
-
-        # Deixa a janela invisível
-        root.withdraw()
-
-        # Garante que ela seja criada
-        root.update()
-
-        # Coloca ela na frente
-        root.attributes("-topmost", True)
-
-        caminho_imagem = filedialog.askopenfilename(
-            parent=root,
-            title="Selecione a foto do aluno",
-            filetypes=[
-                ("Imagens", "*.jpg *.jpeg *.png"),
-                ("Todos os arquivos", "*.*")
-            ]
-        )
-
-        root.destroy()
-
-        if not caminho_imagem:
-
-            print(
-                "Nenhuma imagem selecionada."
-            )
-
+        if dados is None:
             return
 
-        print(
-            f"Imagem selecionada: {caminho_imagem}"
-        )
-
-        CadastroService.cadastrar(
-            matricula,
-            nome,
-            turma,
-            caminho_imagem
-        )
+        try:
+            sucesso, mensagem = CadastroService.cadastrar(
+                dados['matricula'],
+                dados['nome'],
+                dados['turma'],
+                dados['caminho_imagem']
+            )
+            CadastroView.mensagem(
+                'Cadastro de aluno',
+                mensagem,
+                erro=not sucesso
+            )
+        except Exception as erro:
+            CadastroView.mensagem(
+                'Erro no cadastro',
+                f'Não foi possível cadastrar o aluno.\n\n{erro}',
+                erro=True
+            )

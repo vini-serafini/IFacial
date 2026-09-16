@@ -6,102 +6,66 @@ from app.services.gerenciamento_service import (
     GerenciamentoService
 )
 
+from app.views.gerenciamento_view import (
+    GerenciamentoView
+)
+
 
 class GerenciamentoController:
 
     def iniciar(self):
+        matricula = GerenciamentoView.solicitar_matricula()
 
-        matricula = input(
-            'Digite a matrícula: '
-        )
+        if matricula is None:
+            return
 
-        aluno = (
-            AlunoService
-            .buscar_por_matricula(
+        try:
+            aluno = AlunoService.buscar_por_matricula(
                 matricula
             )
-        )
+        except Exception as erro:
+            GerenciamentoView.mensagem(
+                'Erro ao buscar aluno',
+                f'Não foi possível consultar o banco.\n\n{erro}',
+                erro=True
+            )
+            return
 
         if not aluno:
-
-            print(
-                'Aluno não encontrado'
+            GerenciamentoView.mensagem(
+                'Aluno não encontrado',
+                f'Nenhum aluno possui a matrícula {matricula}.',
+                erro=True
             )
-
             return
 
-        print('\n==========')
-        print('ALUNO')
-        print('==========')
+        resposta = GerenciamentoView.editar_aluno(aluno)
 
-        print(
-            f'Nome: {aluno["nome"]}'
-        )
-
-        print(
-            f'Turma: {aluno["turma"]}'
-        )
-
-        print('\n1 - Excluir')
-        print('2 - Atualizar')
-        print('3 - Voltar')
-
-        opcao = input(
-            '\nEscolha: '
-        )
-
-        # ==========================
-        # EXCLUIR
-        # ==========================
-
-        if opcao == '1':
-
-            confirmar = input(
-                '\nTem certeza? (s/n): '
-            ).lower()
-
-            if confirmar == 's':
-
-                (
-                    GerenciamentoService
-                    .excluir(
-                        matricula
-                    )
+        try:
+            if resposta['acao'] == 'excluir':
+                sucesso = GerenciamentoService.excluir(
+                    matricula
+                )
+                GerenciamentoView.mensagem(
+                    'Aluno excluído',
+                    'O aluno e seus arquivos foram removidos.'
+                    if sucesso else 'O aluno não foi encontrado.',
+                    erro=not sucesso
                 )
 
-        # ==========================
-        # ATUALIZAR
-        # ==========================
-
-        elif opcao == '2':
-
-            novo_nome = input(
-                '\nNovo nome: '
-            )
-
-            nova_turma = input(
-                'Nova turma: '
-            ).upper()
-
-            (
-                GerenciamentoService
-                .atualizar(
+            elif resposta['acao'] == 'atualizar':
+                GerenciamentoService.atualizar(
                     matricula,
-                    novo_nome,
-                    nova_turma
+                    resposta['nome'],
+                    resposta['turma']
                 )
-            )
-
-        # ==========================
-        # VOLTAR
-        # ==========================
-
-        elif opcao == '3':
-
-            return
-
-        else:
-
-            print(
-                'Opção inválida'
+                GerenciamentoView.mensagem(
+                    'Aluno atualizado',
+                    'Nome e turma foram atualizados com sucesso.'
+                )
+        except Exception as erro:
+            GerenciamentoView.mensagem(
+                'Erro no gerenciamento',
+                f'Não foi possível concluir a operação.\n\n{erro}',
+                erro=True
             )

@@ -61,7 +61,16 @@ class CadastroService:
                 'Nenhum rosto encontrado.'
             )
 
-            return
+            if os.path.exists(destino_imagem):
+                os.remove(destino_imagem)
+
+            return False, 'Nenhum rosto foi encontrado na imagem.'
+
+        if len(encodings) > 1:
+            if os.path.exists(destino_imagem):
+                os.remove(destino_imagem)
+
+            return False, 'A imagem deve conter somente um rosto.'
 
         encoding = encodings[0]
 
@@ -109,3 +118,5 @@ class CadastroService:
         print(
             'Aluno cadastrado.'
         )
+
+        return True, 'Aluno cadastrado com sucesso.'

@@ -42,6 +42,8 @@ class GerenciamentoService:
             '\nAluno atualizado.'
         )
 
+        return True
+
     @staticmethod
     def excluir(
         matricula
@@ -70,7 +72,9 @@ class GerenciamentoService:
                 '\nAluno não encontrado.'
             )
 
-            return
+            cursor.close()
+            conexao.close()
+            return False
 
         # ==========================
         # APAGAR FOTO
@@ -117,3 +121,5 @@ class GerenciamentoService:
         print(
             '\nAluno removido.'
         )
+
+        return True

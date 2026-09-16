@@ -1,5 +1,6 @@
 import cv2
 import numpy as np
+import unicodedata
 
 from datetime import datetime
 
@@ -15,6 +16,90 @@ LARGURA = 400
 ALTURA = 740
 
 ALTURA_CAMERA = 500
+
+COR_TEXTO = (255, 255, 255)
+COR_TEXTO_SECUNDARIO = (205, 205, 205)
+COR_PAINEL = (38, 38, 38)
+
+
+def texto_compativel(texto):
+    """Remove acentos que a fonte nativa do OpenCV não consegue desenhar."""
+    texto = unicodedata.normalize(
+        'NFKD',
+        str(texto)
+    )
+
+    return texto.encode(
+        'ascii',
+        'ignore'
+    ).decode('ascii')
+
+
+def escrever_ajustado(
+    img,
+    texto,
+    posicao,
+    largura_maxima,
+    escala=0.65,
+    escala_minima=0.4,
+    cor=COR_TEXTO,
+    espessura=2
+):
+    """Reduz a fonte até o texto caber na área reservada."""
+    texto = texto_compativel(texto)
+    escala_atual = escala
+
+    while escala_atual > escala_minima:
+        (largura_texto, _), _ = cv2.getTextSize(
+            texto,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            escala_atual,
+            espessura
+        )
+
+        if largura_texto <= largura_maxima:
+            break
+
+        escala_atual -= 0.05
+
+    cv2.putText(
+        img,
+        texto,
+        posicao,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        max(escala_atual, escala_minima),
+        cor,
+        espessura,
+        cv2.LINE_AA
+    )
+
+
+def escrever_direita(
+    img,
+    texto,
+    y,
+    margem=20,
+    escala=0.55,
+    cor=COR_TEXTO_SECUNDARIO
+):
+    texto = texto_compativel(texto)
+    (largura_texto, _), _ = cv2.getTextSize(
+        texto,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        escala,
+        1
+    )
+
+    cv2.putText(
+        img,
+        texto,
+        (LARGURA - margem - largura_texto, y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        escala,
+        cor,
+        1,
+        cv2.LINE_AA
+    )
 
 
 # ==========================
@@ -233,18 +318,26 @@ def desenhar_interface(
     # PAINEL INFERIOR
     # ==========================
 
-    cor = (
-        (0, 180, 0)
+    cor_status = (
+        (35, 150, 65)
         if liberado
         else
-        (0, 0, 255)
+        (45, 55, 200)
     )
 
     cv2.rectangle(
         canvas,
         (0, ALTURA_CAMERA),
         (LARGURA, ALTURA),
-        cor,
+        COR_PAINEL,
+        -1
+    )
+
+    cv2.rectangle(
+        canvas,
+        (0, ALTURA_CAMERA),
+        (LARGURA, ALTURA_CAMERA + 52),
+        cor_status,
         -1
     )
 
@@ -265,92 +358,89 @@ def desenhar_interface(
         'BLOQUEADO'
     )
 
-    # ==========================
-    # INFORMAÇÕES DO ALUNO
-    # ==========================
-
-    if aluno is not None:
-
-        cv2.putText(
-            canvas,
-            f'Reconhecido: {aluno.nome}',
-            (20, 560),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (255, 255, 255),
-            2
-        )
-
-        cv2.putText(
-            canvas,
-            f'Turma: {aluno.turma}',
-            (20, 600),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (255, 255, 255),
-            2
-        )
-
-    # ==========================
-    # STATUS
-    # ==========================
-
-    cv2.putText(
-        canvas,
-        f'Status: {status}',
-        (20, 640),
+    # Status ocupa uma faixa própria e nunca disputa espaço com os dados.
+    texto_status = f'ACESSO {status}'
+    (largura_status, _), _ = cv2.getTextSize(
+        texto_status,
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.7,
-        (255, 255, 255),
+        0.72,
         2
     )
-
-    # ==========================
-    # AULA ATUAL
-    # ==========================
-
-    if (
-        resultado is not None
-        and
-        "materia_atual" in resultado
-    ):
-
-        aula = resultado[
-            "materia_atual"
-        ]
-
-        cv2.putText(
-            canvas,
-            f'Aula: {aula}',
-            (20, 680),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (255, 255, 255),
-            2
-        )
-
-    # ==========================
-    # DATA E HORA
-    # ==========================
-
     cv2.putText(
         canvas,
-        hora,
-        (300, 560),
+        texto_status,
+        ((LARGURA - largura_status) // 2, 534),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.7,
-        (255, 255, 255),
-        2
+        0.72,
+        COR_TEXTO,
+        2,
+        cv2.LINE_AA
     )
 
-    cv2.putText(
+    nome = aluno.nome if aluno is not None else 'Nao reconhecido'
+    turma = aluno.turma if aluno is not None else '--'
+
+    escrever_ajustado(
+        canvas,
+        f'Aluno: {nome}',
+        (20, 586),
+        LARGURA - 40,
+        escala=0.68
+    )
+
+    cv2.line(
+        canvas,
+        (20, 603),
+        (LARGURA - 20, 603),
+        (75, 75, 75),
+        1
+    )
+
+    escrever_ajustado(
+        canvas,
+        f'Turma: {turma}',
+        (20, 636),
+        175,
+        escala=0.58,
+        espessura=1
+    )
+    escrever_direita(
         canvas,
         data,
-        (240, 600),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.7,
-        (255, 255, 255),
-        2
+        636
+    )
+
+    aula = '--'
+
+    if resultado is not None:
+        aula = resultado.get(
+            'mensagem',
+            resultado.get(
+                'materia_atual',
+                resultado.get('status', '--')
+            )
+        )
+
+    rotulo_aula = (
+        aula
+        if resultado is not None and 'mensagem' in resultado
+        else f'Aula: {aula}'
+    )
+
+    escrever_ajustado(
+        canvas,
+        rotulo_aula,
+        (20, 682),
+        270,
+        escala=0.58,
+        espessura=1
+    )
+    escrever_direita(
+        canvas,
+        hora,
+        682,
+        escala=0.62,
+        cor=COR_TEXTO
     )
 
     return canvas

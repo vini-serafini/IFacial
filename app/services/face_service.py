@@ -43,6 +43,9 @@ class FaceService:
         encodings_conhecidos
     ):
 
+        if not encodings_conhecidos:
+            return [], np.array([]), None
+
         comparacoes = fr.compare_faces(
             encodings_conhecidos,
             encoding_teste,
