@@ -28,13 +28,11 @@ class AlunoService:
 
         for registro in registros:
 
-            encoding = (
-                EncodingService.carregar(
-                    registro[
-                        'encoding_path'
-                    ]
-                )
-            )
+            try:
+                encoding = EncodingService.carregar(registro['encoding_path'])
+            except FileNotFoundError:
+                print(f"Cadastro {registro['matricula']} sem arquivo facial. Recadastre o rosto.")
+                continue
 
             aluno = Aluno(
 

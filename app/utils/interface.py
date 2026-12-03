@@ -318,12 +318,20 @@ def desenhar_interface(
     # PAINEL INFERIOR
     # ==========================
 
+    erro_arduino = (
+        resultado is not None
+        and resultado.get('mensagem') == 'ARDUINO DESCONECTADO'
+    )
+
     cor_status = (
         (35, 150, 65)
         if liberado
         else
         (45, 55, 200)
     )
+
+    if liberado is None or erro_arduino:
+        cor_status = (85, 85, 85)
 
     cv2.rectangle(
         canvas,
@@ -359,7 +367,12 @@ def desenhar_interface(
     )
 
     # Status ocupa uma faixa própria e nunca disputa espaço com os dados.
-    texto_status = f'ACESSO {status}'
+    if erro_arduino:
+        texto_status = 'ERRO'
+    elif liberado is None:
+        texto_status = 'AGUARDANDO VALIDACAO'
+    else:
+        texto_status = f'ACESSO {status}'
     (largura_status, _), _ = cv2.getTextSize(
         texto_status,
         cv2.FONT_HERSHEY_SIMPLEX,

@@ -1,4 +1,6 @@
-import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic
 import cv2
 
 from app.services.aluno_service import (
@@ -13,12 +15,20 @@ from app.services.camera_service import (
     CameraService
 )
 
+from app.services.anti_spoofing_service import (
+    AntiSpoofingService
+)
+
 from app.services.liberacao_service import (
     LiberacaoService
 )
 
 from app.services.arduino_service import (
     ArduinoService
+)
+
+from app.services.log_reconhecimento_service import (
+    LogReconhecimentoService
 )
 
 from app.views.camera_view import (
@@ -30,187 +40,324 @@ from app.utils.interface import (
 )
 
 from app.config.settings import (
+    ANTI_SPOOFING_ATIVO,
+    ANTI_SPOOFING_CONFIANCA_MINIMA,
+    ANTI_SPOOFING_INTERVALO,
+    ANTI_SPOOFING_MINIMO_REAIS,
+    ANTI_SPOOFING_TAMANHO_JANELA,
+    INTERVALO_DETECCAO,
+    INTERVALO_RECONHECIMENTO,
+    TEMPO_GRACA_CONTORNO,
     TEMPO_COOLDOWN,
     TEMPO_AUSENTE
 )
 
 
+TEMPO_AUSENCIA_PAINEL = 0.75
+
+
 class ReconhecimentoController:
 
     def __init__(self):
-
-        self.ultimo_resultado = None
-
-        self.alunos = (
-            AlunoService.carregar_alunos()
-        )
-
-        self.encodings_conhecidos = [
-            aluno.encoding
-            for aluno in self.alunos
-        ]
-
+        self.alunos = AlunoService.carregar_alunos()
+        self.encodings_conhecidos = [aluno.encoding for aluno in self.alunos]
         self.camera = CameraService()
         self.arduino = ArduinoService()
-
-        # ==========================
-        # CONTROLE
-        # ==========================
-
         self.ultimos_acessos = {}
-
-        self.rostos_presentes = {}
-
-        self.ultimo_frame_visto = {}
-
-        # Guarda o resultado enquanto o mesmo rosto continua diante da câmera.
-        # Sem isso, a regra escolar era recalculada em todos os frames.
-        self.resultados_presentes = {}
-
-        # Somente um ciclo mecânico pode existir por vez.
         self.matricula_ciclo_porta = None
-
-        # ==========================
-        # INTERFACE
-        # ==========================
-
-        self.ultimo_aluno = None
-
-        self.ultima_face = None
-
-        self.ultimo_status = False
-
-    # ==========================
-    # EXECUTAR
-    # ==========================
+        self.rostos_liberados = {}
+        self.aluno = None
+        self.status = False
+        self.resultado = None
+        self.face = None
+        self.contorno = None
+        self.ultima_deteccao = 0
+        self.sessao = 0
+        self.matricula_registrada_sessao = None
+        self.ultima_validacao_exibida = None
+        self.face_painel = None
+        self.inicio_ausencia_painel = None
+        self.amostras_prova_vida = deque(maxlen=ANTI_SPOOFING_TAMANHO_JANELA)
+        self.prova_vida_aprovada = not ANTI_SPOOFING_ATIVO
+        self.prova_vida_indisponivel = False
+        self.mensagem_prova_vida = None
 
     def executar(self):
+        with (
+            ThreadPoolExecutor(1) as detector,
+            ThreadPoolExecutor(1) as anti_spoofing,
+            ThreadPoolExecutor(1) as validador,
+        ):
+            try:
+                self.exibir_camera(detector, anti_spoofing, validador)
+            finally:
+                self.camera.liberar()
+                self.arduino.fechar_conexao()
+                CameraView.fechar()
+
+    def exibir_camera(self, detector, anti_spoofing, validador):
+        deteccao = prova_vida = validacao = None
+        proxima_deteccao = proxima_prova_vida = proxima_validacao = 0
+
         while True:
-
-            sucesso, frame = (
-                self.camera.ler_frame()
-            )
-
+            sucesso, frame = self.camera.ler_frame()
             if not sucesso:
+                print('Erro ao acessar webcam')
+                return
 
-                print(
-                    'Erro ao acessar webcam'
-                )
-
-                break
-
-            agora = time.time()
+            agora = monotonic()
             self.processar_eventos_arduino(agora)
+            if deteccao is not None and deteccao.done():
+                mudou = self.atualizar_presenca(deteccao.result(), agora)
+                if mudou:
+                    proxima_validacao = agora
+                deteccao = None
 
-            # ==========================
-            # PROCESSAR FRAME
-            # ==========================
+            if deteccao is None and agora >= proxima_deteccao:
+                deteccao = detector.submit(FaceService.detectar, frame.copy())
+                proxima_deteccao = agora + INTERVALO_DETECCAO
 
-            (
-                faces,
-                encodings
-            ) = FaceService.processar_frame(
-                frame
-            )
-
-            # ==========================
-            # RESET
-            # ==========================
-
-            self.ultimo_aluno = None
-            self.ultima_face = None
-            self.ultimo_status = False
-            self.ultimo_resultado = None
-
-            # Por segurança, não tenta identificar nem liberar ninguém quando
-            # mais de uma pessoa aparece diante da câmera.
-            if len(faces) > 1:
-                self.ultimo_resultado = {
-                    'mensagem': 'APENAS UMA PESSOA POR VEZ'
-                }
-                encodings = []
-
-            # ==========================
-            # PROCESSAR ROSTOS
-            # ==========================
-
-            for encoding, face in zip(
-                encodings,
-                faces
-            ):
-                (
-                    comparacoes,
-                    distancias,
-                    melhor_indice
-                ) = FaceService.reconhecer(
-                    encoding,
-                    self.encodings_conhecidos
-                )
-
-                if melhor_indice is None:
-                    self.ultimo_aluno = None
-                    self.ultima_face = face
-                    self.ultimo_status = False
-                    self.ultimo_resultado = None
-                    continue
-
-                if comparacoes[melhor_indice]:
-                    aluno = self.alunos[melhor_indice]
-
-                    (
-                        liberado,
-                        resultado
-                    ) = self.processar_aluno(
-                        aluno,
-                        agora
-                    )
-
-                    self.ultimo_aluno = aluno
-                    self.ultima_face = face
-                    self.ultimo_status = liberado
-                    self.ultimo_resultado = resultado
-                else:
-                    self.ultimo_aluno = None
-                    self.ultima_face = face
-                    self.ultimo_status = False
-                    self.ultimo_resultado = None
-
-            self.remover_ausentes(agora)
-
-            # ==========================
-            # INTERFACE
-            # ==========================
-
-            tela = desenhar_interface(
-                frame,
-                self.ultima_face,
-                self.ultimo_aluno,
-                self.ultimo_status,
-                self.ultimo_resultado
-            )
-
-            CameraView.mostrar(
-                tela
-            )
-
-            # ==========================
-            # FECHAR
-            # ==========================
+            if prova_vida is not None and prova_vida.done():
+                sessao, resultado_prova_vida, frame_prova_vida = prova_vida.result()
+                if sessao == self.sessao and self.face is not None:
+                    self.aplicar_prova_vida(resultado_prova_vida)
+                    if self.prova_vida_aprovada:
+                        # A primeira identificacao usa exatamente o frame que
+                        # completou a prova de vida, evitando uma troca entre
+                        # a aprovacao e a comparacao facial.
+                        validacao = validador.submit(
+                            self.validar,
+                            frame_prova_vida,
+                            self.sessao,
+                        )
+                        proxima_validacao = agora + INTERVALO_RECONHECIMENTO
+                prova_vida = None
 
             if (
-                cv2.waitKey(1)
-                & 0xFF == ord('q')
+                ANTI_SPOOFING_ATIVO
+                and self.face is not None
+                and not self.prova_vida_aprovada
+                and not self.prova_vida_indisponivel
+                and prova_vida is None
+                and agora >= proxima_prova_vida
             ):
+                prova_vida = anti_spoofing.submit(
+                    self.verificar_prova_vida,
+                    frame.copy(),
+                    tuple(self.face),
+                    self.sessao,
+                )
+                proxima_prova_vida = agora + ANTI_SPOOFING_INTERVALO
 
-                break
+            if validacao is not None and validacao.done():
+                sessao, aluno, resultado = validacao.result()
+                if sessao == self.sessao and self.face is not None:
+                    self.aplicar_validacao(aluno, resultado, agora)
+                    if aluno is not None:
+                        self.ultima_validacao_exibida = (aluno, self.status, self.resultado)
+                validacao = None
 
-        self.finalizar()
+            if (
+                self.face is not None
+                and self.prova_vida_aprovada
+                and validacao is None
+                and agora >= proxima_validacao
+            ):
+                validacao = validador.submit(self.validar, frame.copy(), self.sessao)
+                proxima_validacao = agora + INTERVALO_RECONHECIMENTO
 
-    # ==========================
-    # CONTROLE DA PORTA
-    # ==========================
+            if self.face is not None:
+                self.contorno = tuple(
+                    atual + 0.45 * (alvo - atual)
+                    for atual, alvo in zip(self.contorno, self.face)
+                )
+            if self.face is None and agora - self.ultima_deteccao > TEMPO_GRACA_CONTORNO:
+                self.contorno = None
+            if (
+                self.inicio_ausencia_painel is not None
+                and agora - self.inicio_ausencia_painel >= TEMPO_AUSENCIA_PAINEL
+            ):
+                self.limpar_painel()
+            contorno = tuple(map(round, self.contorno)) if self.contorno else None
+            aluno_exibido, status_exibido, resultado_exibido = (
+                self.ultima_validacao_exibida or (None, None, self.resultado)
+            )
+            if aluno_exibido is None and self.mensagem_prova_vida:
+                resultado_exibido = {'mensagem': self.mensagem_prova_vida}
+            tela = desenhar_interface(
+                frame, contorno, aluno_exibido, status_exibido, resultado_exibido
+            )
+            CameraView.mostrar(tela)
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                return
+            try:
+                if cv2.getWindowProperty('IFacial', cv2.WND_PROP_VISIBLE) < 1:
+                    return
+            except cv2.error:
+                return
 
-    def iniciar_ciclo_porta(self, aluno, agora):
+    def atualizar_presenca(self, faces, agora):
+        face = faces[0] if len(faces) == 1 else None
+        mudou = False
+        if self.face is not None:
+            top, right, bottom, left = self.face
+            if face is None:
+                mudou = True
+            else:
+                t, r, b, l = face
+                mudou = min(right, r) <= max(left, l) or min(bottom, b) <= max(top, t)
+        if mudou:
+            self.sessao += 1
+            self.matricula_registrada_sessao = None
+            self.aluno = None
+            self.status = False
+            self.resultado = None
+            self.reiniciar_prova_vida()
+        self.atualizar_presenca_painel(faces, agora)
+        if mudou and face is not None:
+            self.contorno = None
+        self.face = face
+
+        if len(faces) > 1:
+            self.contorno = None
+            self.resultado = {'mensagem': 'APENAS UMA PESSOA POR VEZ'}
+        elif face is not None:
+            if self.contorno is None:
+                self.contorno = face
+            self.ultima_deteccao = agora
+            if self.aluno is not None and self.aluno.matricula in self.rostos_liberados:
+                self.rostos_liberados[self.aluno.matricula] = agora
+            if self.aluno is None:
+                self.resultado = None
+        else:
+            self.resultado = None
+
+        self.rostos_liberados = {
+            matricula: visto for matricula, visto in self.rostos_liberados.items()
+            if agora - visto < TEMPO_AUSENTE
+        }
+        return mudou
+
+    def reiniciar_prova_vida(self):
+        self.amostras_prova_vida.clear()
+        self.prova_vida_aprovada = not ANTI_SPOOFING_ATIVO
+        self.prova_vida_indisponivel = False
+        self.mensagem_prova_vida = None
+
+    @staticmethod
+    def verificar_prova_vida(frame, face, sessao):
+        try:
+            resultado = AntiSpoofingService.verificar(frame, face)
+            return sessao, resultado, frame
+        except Exception as erro:
+            print(f'Falha na prova de vida ({type(erro).__name__}).')
+            return sessao, {'erro': True}, frame
+
+    def aplicar_prova_vida(self, resultado):
+        if resultado.get('erro'):
+            self.prova_vida_aprovada = False
+            self.prova_vida_indisponivel = True
+            self.mensagem_prova_vida = 'PROVA DE VIDA INDISPONIVEL'
+            return
+
+        amostra_real = (
+            resultado['real']
+            and resultado['confianca'] >= ANTI_SPOOFING_CONFIANCA_MINIMA
+        )
+        self.amostras_prova_vida.append(amostra_real)
+
+        total = len(self.amostras_prova_vida)
+        if total < ANTI_SPOOFING_TAMANHO_JANELA:
+            self.mensagem_prova_vida = (
+                f'VERIFICANDO PROVA DE VIDA {total}/{ANTI_SPOOFING_TAMANHO_JANELA}'
+            )
+            return
+
+        quantidade_reais = sum(self.amostras_prova_vida)
+        self.prova_vida_aprovada = quantidade_reais >= ANTI_SPOOFING_MINIMO_REAIS
+        self.mensagem_prova_vida = (
+            'PROVA DE VIDA APROVADA'
+            if self.prova_vida_aprovada
+            else 'FOTO OU TELA DETECTADA'
+        )
+
+    def limpar_painel(self):
+        self.ultima_validacao_exibida = None
+        self.face_painel = None
+        self.inicio_ausencia_painel = None
+
+    def atualizar_presenca_painel(self, faces, agora):
+        if len(faces) > 1:
+            self.limpar_painel()
+            return
+        if not faces:
+            if self.face_painel is not None and self.inicio_ausencia_painel is None:
+                self.inicio_ausencia_painel = agora
+            return
+
+        top, right, bottom, left = faces[0]
+        if self.face_painel is not None:
+            t, r, b, l = self.face_painel
+            if min(right, r) <= max(left, l) or min(bottom, b) <= max(top, t):
+                self.limpar_painel()
+        self.face_painel = faces[0]
+        self.inicio_ausencia_painel = None
+
+    def validar(self, frame, sessao):
+        try:
+            faces, encodings = FaceService.processar_frame(frame)
+            if len(faces) != 1 or not encodings:
+                return sessao, None, None
+            comparacoes, _, indice = FaceService.reconhecer(
+                encodings[0], self.encodings_conhecidos
+            )
+            if indice is None or not comparacoes[indice]:
+                return sessao, None, None
+            aluno = self.alunos[indice]
+            return sessao, aluno, LiberacaoService.aluno_pode_sair(aluno)
+        except Exception as erro:
+            print(f'Falha na validacao ({type(erro).__name__}).')
+            return sessao, None, {'mensagem': 'VALIDACAO INDISPONIVEL'}
+
+    def aplicar_validacao(self, aluno, resultado, agora):
+        self.mensagem_prova_vida = None
+        primeiro_reconhecimento = (
+            aluno is not None
+            and self.matricula_registrada_sessao != aluno.matricula
+        )
+        self.aluno = aluno
+        self.resultado = resultado
+        self.status = False
+        if primeiro_reconhecimento:
+            try:
+                LogReconhecimentoService.registrar(aluno)
+                self.matricula_registrada_sessao = aluno.matricula
+            except Exception as erro:
+                print(
+                    'Aluno reconhecido, mas o evento nao foi registrado '
+                    f'({type(erro).__name__}).'
+                )
+
+        if aluno is None or not resultado or not resultado.get('liberado', False):
+            return
+
+        matricula = aluno.matricula
+        if matricula in self.rostos_liberados:
+            self.rostos_liberados[matricula] = agora
+            self.status = True
+            return
+        if agora - self.ultimos_acessos.get(matricula, float('-inf')) < TEMPO_COOLDOWN:
+            return
+
+        if self.iniciar_ciclo_porta(aluno):
+            self.rostos_liberados[matricula] = agora
+            self.status = True
+        else:
+            self.resultado = self.resultado_com_mensagem(
+                resultado, 'PORTA EM USO' if self.arduino.conectado else 'ARDUINO DESCONECTADO'
+            )
+
+    def iniciar_ciclo_porta(self, aluno):
         if self.matricula_ciclo_porta is not None:
             return False
 
@@ -245,237 +392,3 @@ class ReconhecimentoController:
                     )
 
                 self.matricula_ciclo_porta = None
-
-    # ==========================
-    # PROCESSAR ALUNO
-    # ==========================
-
-    def processar_aluno(
-        self,
-        aluno,
-        agora
-    ):
-
-        matricula = aluno.matricula
-
-        # ==========================
-        # ÚLTIMO FRAME
-        # ==========================
-
-        self.ultimo_frame_visto[
-            matricula
-        ] = agora
-
-        resultado = self.resultados_presentes.get(
-            matricula
-        )
-
-        # ==========================
-        # JÁ PRESENTE
-        # ==========================
-
-        if (
-            matricula
-            in self.rostos_presentes
-        ):
-
-            estado = (
-                self.rostos_presentes[
-                    matricula
-                ]
-            )
-
-            # ==========================
-            # LIBERADO
-            # ==========================
-
-            if estado == 'liberado':
-
-                return True, resultado
-
-            # ==========================
-            # BLOQUEADO
-            # ==========================
-
-            elif estado == 'bloqueado':
-
-                ultimo_acesso = (
-                    self.ultimos_acessos.get(
-                        matricula
-                    )
-                )
-
-                # nunca liberou antes
-                if ultimo_acesso is None:
-
-                    return False, resultado
-
-                tempo_passado = (
-                    agora - ultimo_acesso
-                )
-
-                restante = int(
-                    TEMPO_COOLDOWN -
-                    tempo_passado
-                )
-
-                # ==========================
-                # LIBERAR AUTOMÁTICO
-                # ==========================
-
-                if restante <= 0:
-
-                    # O fim do cooldown não pode ignorar a regra escolar.
-                    if resultado.get('liberado', False):
-                        if self.iniciar_ciclo_porta(aluno, agora):
-                            self.rostos_presentes[
-                                matricula
-                            ] = 'liberado'
-                            return True, resultado
-
-                        return False, self.resultado_com_mensagem(
-                            resultado,
-                            'PORTA INDISPONIVEL'
-                        )
-
-                return False, resultado
-
-        # Consulta a regra apenas quando o aluno aparece. Enquanto ele permanecer
-        # diante da câmera, os frames seguintes reutilizam este resultado.
-        resultado = (
-            LiberacaoService
-            .aluno_pode_sair(aluno)
-        )
-        self.resultados_presentes[
-            matricula
-        ] = resultado
-
-        # ==========================
-        # REGRA ESCOLAR
-        # ==========================
-
-        liberado = resultado[
-            "liberado"
-        ]
-
-        bloqueado = not liberado
-
-        # ==========================
-        # COOLDOWN
-        # ==========================
-
-        ultimo_acesso = (
-            self.ultimos_acessos.get(
-                matricula
-            )
-        )
-
-        if ultimo_acesso is not None:
-
-            tempo_passado = (
-                agora - ultimo_acesso
-            )
-
-            if (
-                tempo_passado
-                < TEMPO_COOLDOWN
-            ):
-
-                bloqueado = True
-
-        # ==========================
-        # BLOQUEADO
-        # ==========================
-
-        if bloqueado:
-
-            self.rostos_presentes[
-                matricula
-            ] = 'bloqueado'
-
-            return False, resultado
-
-        # ==========================
-        # LIBERADO
-        # ==========================
-
-        print(
-            f'{aluno.nome} liberado'
-        )
-
-        if not self.iniciar_ciclo_porta(aluno, agora):
-            self.rostos_presentes[
-                matricula
-            ] = 'bloqueado'
-            return False, self.resultado_com_mensagem(
-                resultado,
-                'ARDUINO DESCONECTADO'
-                if not self.arduino.conectado
-                else 'PORTA EM USO'
-            )
-
-        self.rostos_presentes[
-            matricula
-        ] = 'liberado'
-
-        return True, resultado
-
-    # ==========================
-    # REMOVER AUSENTES
-    # ==========================
-
-    def remover_ausentes(
-        self,
-        agora
-    ):
-
-        remover = []
-
-        for matricula in (
-            self.ultimo_frame_visto
-        ):
-
-            tempo_sem_ver = (
-                agora -
-                self.ultimo_frame_visto[
-                    matricula
-                ]
-            )
-
-            if (
-                tempo_sem_ver
-                > TEMPO_AUSENTE
-            ):
-
-                remover.append(
-                    matricula
-                )
-
-        for matricula in remover:
-
-            self.rostos_presentes.pop(
-                matricula,
-                None
-            )
-
-            self.ultimo_frame_visto.pop(
-                matricula,
-                None
-            )
-
-            self.resultados_presentes.pop(
-                matricula,
-                None
-            )
-
-    # ==========================
-    # FINALIZAR
-    # ==========================
-
-    def finalizar(self):
-
-        self.camera.liberar()
-
-        self.arduino.fechar_conexao()
-
-        CameraView.fechar()

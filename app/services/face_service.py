@@ -11,7 +11,7 @@ from app.config.settings import (
 class FaceService:
 
     @staticmethod
-    def processar_frame(frame):
+    def preparar_frame(frame):
 
         frame_pequeno = cv2.resize(
             frame,
@@ -20,16 +20,19 @@ class FaceService:
             fy=ESCALA_FRAME
         )
 
-        rgb = cv2.cvtColor(
-            frame_pequeno,
-            cv2.COLOR_BGR2RGB
-        )
+        return cv2.cvtColor(frame_pequeno, cv2.COLOR_BGR2RGB)
 
-        faces = fr.face_locations(
-            rgb,
-            model='hog'
-        )
+    @staticmethod
+    def detectar(frame):
+        rgb = FaceService.preparar_frame(frame)
+        return fr.face_locations(rgb, number_of_times_to_upsample=1, model='hog')
 
+    @staticmethod
+    def processar_frame(frame):
+        rgb = FaceService.preparar_frame(frame)
+        faces = fr.face_locations(rgb, model='hog')
+        if len(faces) != 1:
+            return faces, []
         encodings = fr.face_encodings(
             rgb,
             faces

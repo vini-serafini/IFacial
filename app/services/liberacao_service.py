@@ -101,6 +101,9 @@ class LiberacaoService:
         "",
         "Programação I",
         "PROGRAMAÇÃO I",
+        "Programação II",
+        "PROGRAMAÇÃO II",
+        "Projetos/AA"
         #"GEOGRAFIA (GEO.)",
         #"L. PORTUGUESA",
         #"OPT. FIS / PROD. TEX"
@@ -127,9 +130,14 @@ class LiberacaoService:
         creds
     )
 
-    planilha = client.open_by_url(
-        url_plan
-    )
+    client.set_timeout((3, 5))
+    planilha = None
+
+    @classmethod
+    def abrir_planilha(cls):
+        if cls.planilha is None:
+            cls.planilha = cls.client.open_by_url(cls.url_plan)
+        return cls.planilha
 
     _cache_dados = {}
 
@@ -144,7 +152,7 @@ class LiberacaoService:
             if agora - criado_em < TEMPO_CACHE_PLANILHA:
                 return dados
 
-        aba = LiberacaoService.planilha.worksheet(
+        aba = LiberacaoService.abrir_planilha().worksheet(
             LiberacaoService.ABAS[turma]
         )
         dados = aba.get_all_values()
@@ -241,12 +249,12 @@ class LiberacaoService:
         # HORÁRIO ATUAL
         # =====================================================
 
-        #agora = datetime.now().time()
+        agora = datetime.now().time()
 
-        agora = datetime.strptime(
-            "15:40",
-            "%H:%M"
-            ).time()
+        #agora = datetime.strptime(
+         #   "15:40",
+          #  "%H:%M"
+           # ).time()
 
         print("Horario atual:", agora)
 

@@ -3,6 +3,8 @@ import shutil
 import numpy as np
 import face_recognition as fr
 
+from PIL import Image, ImageOps
+
 from app.database.connection import (
     conectar
 )
@@ -47,12 +49,38 @@ class CadastroService:
             destino_imagem
         )
 
-        imagem = fr.load_image_file(
-            destino_imagem
+        # Algumas fotos de celular dependem da orientação EXIF. Sem aplicar
+        # essa informação, a imagem pode chegar girada ao detector facial.
+        with Image.open(destino_imagem) as imagem_pil:
+            imagem_pil = ImageOps.exif_transpose(
+                imagem_pil
+            ).convert('RGB')
+
+            # Limita fotos muito grandes para evitar consumo desnecessário de
+            # memória sem perder detalhes importantes do rosto.
+            imagem_pil.thumbnail(
+                (1600, 1600),
+                Image.Resampling.LANCZOS
+            )
+            imagem = np.array(imagem_pil)
+
+        localizacoes = fr.face_locations(
+            imagem,
+            number_of_times_to_upsample=1,
+            model='hog'
         )
 
+        # Segunda tentativa mais sensível para rosto pequeno ou mais distante.
+        if len(localizacoes) == 0:
+            localizacoes = fr.face_locations(
+                imagem,
+                number_of_times_to_upsample=2,
+                model='hog'
+            )
+
         encodings = fr.face_encodings(
-            imagem
+            imagem,
+            known_face_locations=localizacoes
         )
 
         if len(encodings) == 0:
